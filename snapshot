@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""
+create_blockchain_archive.py
+Single-file utility to produce a blockchain archive bundle, its SHA-256 checksum,
+an optional GPG signature, and optional IPFS upload.
+
+Usage examples:
+  # create archive from snapshot/ and write checksum file
+  ./create_blockchain_archive.py --snapshot snapshot/ --out blockchain-archive.tar.gz
+
+  # create archive, include manifest values, and sign with GPG key
+  ./create_blockchain_archive.py --snapshot snapshot/ --chain ethereum \
+    --from-block 15000000 --to-block 15010000 --node "geth v1.12.0" \
+    --out blockchain-archive.tar.gz --sign-key you@example.com
+
+  # upload to IPFS (if `ipfs` CLI available)
+  ./create_blockchain_archive.py --snapshot snapshot/ --out blockchain-archive.tar.gz --ipfs
+"""
+
+from __future__ import annotations
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import hashlib
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+def compute_sha256_hex(path: Path) -> str:
+    """Compute SHA-256 hex digest of a file, streaming in chunks."""
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(8192), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def write_sha256_file(hash_hex: str, out_path: Path):
+    """Write the checksum in the form used by sha256sum (just the hex or hex + filename)."""
+    # We'll write just the hex (single-file repo style). Also write a second file compatible with sha256sum -c
+    out_path.write_text(hash_hex + "\n")
+    # also write a companion file with filename for easy verification using sha256sum -c
+    companion = out_path.with_name(out_path.name + ".sha256sum")
+    companion.write_text(f"{hash_hex}  {out_path.with_suffix('').name}\n")
+
+def ensure_manifest(snapshot_dir: Path, chain: Optional[str], from_block: Optional[int],
+                    to_block: Optional[int], node: Optional[str], notes: Optional[str],
+                    exported_at_utc: Optional[str]) -> Path:
+    """Create a temporary manifest.json inside snapshot_dir and return its path."""
+    manifest = {
+        "chain": chain or None,
+        "from_block": from_block,
+        "to_block": to_block,
+        "exported_at_utc": exported_at_utc or datetime.now(timezone.utc).isoformat(),
+        "node": node or None,
+        "notes": notes or None
+    }
+    # Remove None values
+    manifest = {k: v for k, v in manifest.items() if v is not None}
+    manifest_path = snapshot_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
+    return manifest_path
+
+def create_tar_gz(snapshot_dir: Path, out_path: Path, compresslevel: int = 9):
+    """Create a tar.gz archive from the snapshot_dir. Overwrites out_path if exists."""
+    if out_path.exists():
+        out_path.unlink()
+    # Use tarfile module which uses gzip with compresslevel
+    with tarfile.open(out_path, "w:gz", compresslevel=compresslevel) as tar:
+        # add contents of snapshot_dir under a top-level folder named snapshot/
+        for item in sorted(snapshot_dir.rglob('*')):
+            # tar.add expects relative names to keep archive neat
+            arcname = item.relative_to(snapshot_dir.parent)
+            tar.add(item, arcname=arcname)
+
+def gpg_sign(file_to_sign: Path, signer: str) -> Optional[Path]:
+    """Create a detached ASCII-armored signature using gpg if available. Returns signature path."""
+    if shutil.which("gpg") is None:
+        print("gpg not found in PATH; skipping signature.", file=sys.stderr)
+        return None
+    sig_path = file_to_sign.with_suffix(file_to_sign.suffix + ".asc")
+    cmd = ["gpg", "--batch", "--yes", "--armor", "--output", str(sig_path), "--detach-sign", "--local-user", signer, str(file_to_sign)]
+    try:
+        subprocess.run(cmd, check=True)
+        return sig_path
+    except subprocess.CalledProcessError as e:
+        print(f"GPG signing failed: {e}", file=sys.stderr)
+        return None
+
+def ipfs_add(file_to_add: Path) -> Optional[str]:
+    """Add file to IPFS using `ipfs add -Q` to get CID (requires ipfs CLI)."""
+    if shutil.which("ipfs") is None:
+        print("ipfs CLI not found in PATH; skipping IPFS upload.", file=sys.stderr)
+        return None
+    cmd = ["ipfs", "add", "-Q", str(file_to_add)]
+    try:
+        result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True)
+        cid = result.stdout.strip()
+        return cid
+    except subprocess.CalledProcessError as e:
+        print(f"ipfs add failed: {e}", file=sys.stderr)
+        return None
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Create blockchain archive tar.gz + sha256 and optional signature/IPFS upload.")
+    p.add_argument("--snapshot", required=True, type=Path, help="Path to snapshot folder to archive (will include manifest.json inside).")
+    p.add_argument("--out", required=True, type=Path, help="Output tar.gz path (e.g. blockchain-archive.tar.gz).")
+    p.add_argument("--chain", help="Chain identifier (e.g. ethereum)")
+    p.add_argument("--from-block", type=int, help="From block number")
+    p.add_argument("--to-block", type=int, help="To block number")
+    p.add_argument("--node", help="Node software and version string")
+    p.add_argument("--notes", help="Optional notes to include in manifest")
+    p.add_argument("--sign-key", help="GPG key id or email to create detached signature (requires gpg installed)")
+    p.add_argument("--ipfs", action="store_true", help="Upload resulting archive to IPFS using `ipfs` CLI (requires ipfs installed)")
+    p.add_argument("--exported-at-utc", help="Override exported_at_utc timestamp (ISO8601)")
+    return p.parse_args()
+
+def main():
+    args = parse_args()
+    snapshot_dir: Path = args.snapshot.resolve()
+    if not snapshot_dir.exists() or not snapshot_dir.is_dir():
+        print("snapshot directory does not exist or is not a directory", file=sys.stderr)
+        sys.exit(2)
+
+    out_path: Path = args.out.resolve()
+    sha_file_path = out_path.with_suffix(out_path.suffix + ".sha256")  # blockchain-archive.tar.gz.sha256
+
+    # Work in a temporary dir to avoid polluting original snapshot, but we will copy contents
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        staged = td_path / snapshot_dir.name
+        shutil.copytree(snapshot_dir, staged)
+
+        # create manifest.json inside staged
+        ensure_manifest(staged, args.chain, args.from_block, args.to_block, args.node, args.notes, args.exported_at_utc)
+
+        # create tar.gz from staged parent so that archive contains a top-level folder named like snapshot_dir.name
+        create_tar_gz(staged, out_path)
+
+    # Compute checksum and write sha256 file
+    hash_hex = compute_sha256_hex(out_path)
+    write_sha256_file(hash_hex, sha_file_path)
+    print(f"Created archive: {out_path}")
+    print(f"Wrote checksum file: {sha_file_path} (hex only)")
+    companion = sha_file_path.with_name(sha_file_path.name + ".sha256sum")
+    print(f"Wrote companion sha256sum file: {companion} (for `sha256sum -c`)")
+
+    # Optionally sign
+    if args.sign_key:
+        sig = gpg_sign(out_path, args.sign_key)
+        if sig:
+            print(f"GPG signature created: {sig}")
+
+    # Optionally upload to IPFS
+    if args.ipfs:
+        cid = ipfs_add(out_path)
+        if cid:
+            print(f"Uploaded to IPFS CID: {cid}")
+            print(f"Gateway URL: https://ipfs.io/ipfs/{cid}")
+
+    # Final verification hint
+    print("\nVerification examples:")
+    print(f"  sha256sum -c {companion}")
+    print(f"  tar -xzf {out_path}  # extract archive")
+
+if __name__ == "__main__":
+    main()
